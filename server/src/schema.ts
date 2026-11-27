@@ -1,0 +1,43 @@
+import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+export const foodEntries = sqliteTable("food_entries", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  // Local calendar day the food belongs to, YYYY-MM-DD.
+  date: text("date").notNull(),
+  name: text("name").notNull(),
+  calories: integer("calories").notNull(),
+  meal: text("meal", { enum: ["breakfast", "lunch", "dinner", "snack"] })
+    .notNull()
+    .default("snack"),
+  note: text("note"),
+  // Optional macro breakdown, in grams (sodium in milligrams).
+  proteinG: real("protein_g"),
+  carbsG: real("carbs_g"),
+  sugarG: real("sugar_g"),
+  fiberG: real("fiber_g"),
+  saturatedFatG: real("saturated_fat_g"),
+  unsaturatedFatG: real("unsaturated_fat_g"),
+  sodiumMg: real("sodium_mg"),
+  // Blob key of an attached food photo, when the entry came from one.
+  imageBlobKey: text("image_blob_key"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const stepEntries = sqliteTable("step_entries", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  // Local calendar day the steps belong to, YYYY-MM-DD.
+  date: text("date").notNull(),
+  steps: integer("steps").notNull(),
+  source: text("source"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const settings = sqliteTable("settings", {
+  id: integer("id").primaryKey(),
+  calorieGoal: integer("calorie_goal").notNull().default(2000),
+  stepGoal: integer("step_goal").notNull().default(10000),
+});

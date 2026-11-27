@@ -1,0 +1,16 @@
+node_modules/
+dist/
+dist-cvm/
+*.db
+*.db-journal
+*.sqlite
+*.sqlite-journal
+.env
+.env.*
+!.env.example
+.DS_Store
+*.tsbuildinfo
+.space-build/
+.harness/
+audits/
+blobs/
