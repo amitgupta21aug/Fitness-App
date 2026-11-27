@@ -29,6 +29,13 @@
       "when": 1795752812921,
       "tag": "0004_add_lab_reports_and_meal_plans",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1795753721642,
+      "tag": "0005_add_good_and_attention_summaries_to_lab_reports",
+      "breakpoints": true
     }
   ]
 }

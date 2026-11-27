@@ -5,6 +5,11 @@ type ActionsModule,
 type Ctx,
 } from "@hatch/space-sdk";
 import { asc, desc, eq, gte } from "drizzle-orm";
+// Side-effect import: registers the PDF.js worker on globalThis so the
+// bundled server can parse PDFs in-process — there is no separate worker
+// file for it to load next to the single-file actions bundle.
+import "pdfjs-dist/legacy/build/pdf.worker.mjs";
+import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import * as schema from "./schema";
 
 const dateString = z
@@ -128,6 +133,8 @@ const labExtractionShape = z.object({
   markers: z.array(labMarkerShape),
   keyFindings: z.array(z.string()),
   concerns: z.array(z.string()),
+  goodResults: z.array(z.string()),
+  needsAttention: z.array(z.string()),
 });
 
 const labReportShape = z.object({
@@ -141,6 +148,8 @@ const labReportShape = z.object({
   markers: z.array(labMarkerShape),
   keyFindings: z.array(z.string()),
   concerns: z.array(z.string()),
+  goodResults: z.array(z.string()),
+  needsAttention: z.array(z.string()),
   created_at: z.string(),
 });
 
@@ -168,6 +177,8 @@ function labRowToShape(row: LabRow): z.infer<typeof labReportShape> {
     markers: parseJsonArray<z.infer<typeof labMarkerShape>>(row.markersJson, []),
     keyFindings: parseJsonArray<string>(row.keyFindingsJson, []),
     concerns: parseJsonArray<string>(row.concernsJson, []),
+    goodResults: parseJsonArray<string>(row.goodResultsJson, []),
+    needsAttention: parseJsonArray<string>(row.needsAttentionJson, []),
     created_at: row.createdAt.toISOString(),
   };
 }
@@ -242,7 +253,56 @@ const LAB_EXTRACT_RULES = [
   "Do not invent values that are not visible. If a value is blurry or cut off, skip that marker rather than guessing.",
   "Title the report the way a person would file it, e.g. 'Lipid panel — Nov 2026'. reportDate is the collection/report date printed on the report as YYYY-MM-DD, or null if not shown.",
   "Summary: 2-3 plain sentences on what the report shows overall. keyFindings: the most important results in plain language. concerns: results outside their reference range that diet and lifestyle commonly address (cholesterol/ApoB, blood sugar, triglycerides, blood-pressure-related sodium, vitamin D, iron, B12, thyroid where relevant) — factual, brief, and not a diagnosis or medical advice.",
+  "Also split the results into a plain good/bad summary the person can grasp at a glance:",
+  "- goodResults: one short line per result that is in range or otherwise a good sign, naming the test and its value (e.g. 'HDL cholesterol 58 mg/dL — in the protective range'). Only results actually present in the report; never invent one.",
+  "- needsAttention: one short line per result outside its reference range, naming the test, its value, and which way it is off (e.g. 'LDL cholesterol 148 mg/dL — above the under-100 range'). If every result is in range, return an empty list.",
 ].join("\n");
+
+// Pulls the text layer out of every page of a PDF, one page after another,
+// grouping text items into lines so tables keep their row structure.
+async function extractPdfText(
+  bytes: Uint8Array,
+): Promise<{ text: string; pageCount: number }> {
+  const doc = await getDocument({ data: bytes }).promise;
+  const pageTexts: string[] = [];
+  for (let p = 1; p <= doc.numPages; p++) {
+    const page = await doc.getPage(p);
+    const content = await page.getTextContent();
+    let pageText = "";
+    let lastY: number | null = null;
+    for (const item of content.items) {
+      if (!("str" in item)) continue;
+      const y = Math.round(item.transform[5]);
+      if (lastY !== null && Math.abs(y - lastY) > 2) {
+        pageText += "\n";
+      } else if (pageText.length > 0 && !pageText.endsWith("\n")) {
+        pageText += " ";
+      }
+      pageText += item.str;
+      lastY = y;
+    }
+    pageTexts.push(pageText.trim());
+  }
+  return { text: pageTexts.join("\n\n"), pageCount: doc.numPages };
+}
+
+// Runs the lab extraction over report text — pasted values, or the text
+// pulled from every page of a PDF. `intro` says where the text came from.
+async function extractLabFromText(
+  ctx: Ctx,
+  text: string,
+  intro: string,
+): Promise<z.infer<typeof labExtractionShape> | null> {
+  return ctx.inference.complete(
+    [
+      `${intro}: "${text}"`,
+      "Structure them into a lab report.",
+      LAB_EXTRACT_RULES,
+      "For text input, reference ranges may not be given; when they are not, flag markers using widely used standard adult reference ranges and say in the note that the range is a standard one, not from the report.",
+    ].join("\n"),
+    { schema: labExtractionShape, timeout_secs: 240 },
+  );
+}
 
 export const Actions = {
   getGoals: defineAction({
@@ -687,7 +747,7 @@ export const Actions = {
 
   uploadLabReport: defineAction({
     description:
-      "Uploads a blood work / lab report file (JPEG/PNG photo or screenshot, or PDF), stores it, and extracts its markers when it is an image.",
+      "Uploads a blood work / lab report file (JPEG/PNG photo or screenshot, or PDF), stores it, and extracts its markers — for a PDF, from the text of every page.",
     request: z.object({
       dataBase64: z.string().min(1).max(25000000),
       mimeType: z.string().max(100),
@@ -716,20 +776,68 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
 
       if (isPdf) {
+        let pdfText = "";
+        let pageCount = 0;
+        try {
+          const extracted = await extractPdfText(new Uint8Array(bytes));
+          pdfText = extracted.text;
+          pageCount = extracted.pageCount;
+        } catch {
+          pdfText = "";
+        }
+        if (pdfText.trim().length < 40) {
+          // No usable text layer: this PDF is scanned page images, which
+          // text extraction cannot read. Save it for viewing and say so.
+          const result = await db
+            .insert(schema.labReports)
+            .values({
+              title: args.fileName ? `Lab report — ${args.fileName}` : "Lab report (PDF)",
+              reportDate: null,
+              blobKey: key,
+              mimeType: args.mimeType,
+              fileName: args.fileName ?? null,
+              summary:
+                "This PDF appears to be scanned page images with no readable text layer, so its values couldn't be pulled out automatically. Upload a photo or screenshot of its results pages instead, or paste the key values below — either way you can then build a meal plan from it.",
+              markersJson: JSON.stringify([]),
+              keyFindingsJson: JSON.stringify([]),
+              concernsJson: JSON.stringify([]),
+              goodResultsJson: JSON.stringify([]),
+              needsAttentionJson: JSON.stringify([]),
+              rawText: null,
+            })
+            .returning({ id: schema.labReports.id });
+          const id = result[0]?.id;
+          if (!id) throw new Error("uploadLabReport: insert returned no rows");
+          const rows = await db.select().from(schema.labReports).where(eq(schema.labReports.id, id)).limit(1);
+          ctx.invalidateQueries();
+          return { report: rows[0] ? labRowToShape(rows[0]) : null, error: null };
+        }
+        const extraction = await extractLabFromText(
+          ctx,
+          pdfText.slice(0, 16000),
+          `These are blood work / lab results read from all ${pageCount} page${pageCount === 1 ? "" : "s"} of a PDF lab report, in page order`,
+        );
+        if (!extraction) {
+          return {
+            report: null,
+            error: "Couldn't pull results out of that PDF. Try again, or paste the key values instead.",
+          };
+        }
         const result = await db
           .insert(schema.labReports)
           .values({
-            title: args.fileName ? `Lab report — ${args.fileName}` : "Lab report (PDF)",
-            reportDate: null,
+            title: extraction.title,
+            reportDate: extraction.reportDate,
             blobKey: key,
             mimeType: args.mimeType,
             fileName: args.fileName ?? null,
-            summary:
-              "PDF saved. Automatic reading works on photos and screenshots, so for this PDF either upload a screenshot of its results pages, or paste the key values below using 'Paste results instead' — either way you can then build a meal plan from it.",
-            markersJson: JSON.stringify([]),
-            keyFindingsJson: JSON.stringify([]),
-            concernsJson: JSON.stringify([]),
-            rawText: null,
+            summary: extraction.summary,
+            markersJson: JSON.stringify(extraction.markers),
+            keyFindingsJson: JSON.stringify(extraction.keyFindings),
+            concernsJson: JSON.stringify(extraction.concerns),
+            goodResultsJson: JSON.stringify(extraction.goodResults),
+            needsAttentionJson: JSON.stringify(extraction.needsAttention),
+            rawText: pdfText.slice(0, 20000),
           })
           .returning({ id: schema.labReports.id });
         const id = result[0]?.id;
@@ -773,6 +881,8 @@ export const Actions = {
           markersJson: JSON.stringify(extraction.markers),
           keyFindingsJson: JSON.stringify(extraction.keyFindings),
           concernsJson: JSON.stringify(extraction.concerns),
+          goodResultsJson: JSON.stringify(extraction.goodResults),
+          needsAttentionJson: JSON.stringify(extraction.needsAttention),
           rawText: null,
         })
         .returning({ id: schema.labReports.id });
@@ -795,14 +905,10 @@ export const Actions = {
       error: z.string().nullable(),
     }),
     async handler(ctx, args) {
-      const extraction = await ctx.inference.complete(
-        [
-          `These are blood work / lab results provided as text: "${args.text}"`,
-          "Structure them into a lab report.",
-          LAB_EXTRACT_RULES,
-          "For text input, reference ranges may not be given; when they are not, flag markers using widely used standard adult reference ranges and say in the note that the range is a standard one, not from the report.",
-        ].join("\n"),
-        { schema: labExtractionShape },
+      const extraction = await extractLabFromText(
+        ctx,
+        args.text,
+        "These are blood work / lab results provided as text",
       );
       if (!extraction) {
         return {
@@ -823,6 +929,8 @@ export const Actions = {
           markersJson: JSON.stringify(extraction.markers),
           keyFindingsJson: JSON.stringify(extraction.keyFindings),
           concernsJson: JSON.stringify(extraction.concerns),
+          goodResultsJson: JSON.stringify(extraction.goodResults),
+          needsAttentionJson: JSON.stringify(extraction.needsAttention),
           rawText: args.text,
         })
         .returning({ id: schema.labReports.id });
@@ -849,6 +957,81 @@ export const Actions = {
       if (!row?.blobKey) return { url: null, mimeType: row?.mimeType ?? null };
       const url = await ctx.blobs.getUrl(row.blobKey);
       return { url, mimeType: row.mimeType };
+    },
+  }),
+
+  rereadLabReportPdf: defineAction({
+    description:
+      "Re-reads an already-saved lab report PDF (the client sends the stored file's bytes) across all its pages and fills in the report's extracted results in place.",
+    request: z.object({
+      id: z.number().int().positive(),
+      dataBase64: z.string().min(1).max(25000000),
+    }),
+    response: z.object({
+      report: labReportShape.nullable(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.labReports)
+        .where(eq(schema.labReports.id, args.id))
+        .limit(1);
+      const row = rows[0];
+      if (!row) return { report: null, error: "That lab report no longer exists." };
+      if (row.mimeType !== "application/pdf") {
+        return { report: labRowToShape(row), error: "Only PDF reports can be re-read this way." };
+      }
+      const bytes = Buffer.from(args.dataBase64, "base64");
+      let pdfText = "";
+      let pageCount = 0;
+      try {
+        const extracted = await extractPdfText(new Uint8Array(bytes));
+        pdfText = extracted.text;
+        pageCount = extracted.pageCount;
+      } catch {
+        pdfText = "";
+      }
+      if (pdfText.trim().length < 40) {
+        return {
+          report: labRowToShape(row),
+          error:
+            "This PDF has no readable text — it looks like scanned page images. Upload a photo or screenshot of its results pages instead, and those will be read automatically.",
+        };
+      }
+      const extraction = await extractLabFromText(
+        ctx,
+        pdfText.slice(0, 16000),
+        `These are blood work / lab results read from all ${pageCount} page${pageCount === 1 ? "" : "s"} of a PDF lab report, in page order`,
+      );
+      if (!extraction) {
+        return {
+          report: labRowToShape(row),
+          error: "Couldn't pull results out of that PDF. Try again, or paste the key values instead.",
+        };
+      }
+      await db
+        .update(schema.labReports)
+        .set({
+          title: extraction.title,
+          reportDate: extraction.reportDate,
+          summary: extraction.summary,
+          markersJson: JSON.stringify(extraction.markers),
+          keyFindingsJson: JSON.stringify(extraction.keyFindings),
+          concernsJson: JSON.stringify(extraction.concerns),
+          goodResultsJson: JSON.stringify(extraction.goodResults),
+          needsAttentionJson: JSON.stringify(extraction.needsAttention),
+          rawText: pdfText.slice(0, 20000),
+        })
+        .where(eq(schema.labReports.id, args.id));
+      const updated = await db
+        .select()
+        .from(schema.labReports)
+        .where(eq(schema.labReports.id, args.id))
+        .limit(1);
+      ctx.invalidateQueries();
+      return { report: updated[0] ? labRowToShape(updated[0]) : null, error: null };
     },
   }),
 

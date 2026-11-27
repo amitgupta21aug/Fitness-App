@@ -403,6 +403,7 @@ export function App() {
   const [labNote, setLabNote] = useState<string | null>(null);
   const [labText, setLabText] = useState("");
   const [showLabFileId, setShowLabFileId] = useState<number | null>(null);
+  const [rereadingId, setRereadingId] = useState<number | null>(null);
   const [selectedLabId, setSelectedLabId] = useState<number | null>(null);
   const [dietPref, setDietPref] = useState<DietPreference | null>(null);
   const [planNotes, setPlanNotes] = useState("");
@@ -684,7 +685,7 @@ export function App() {
       setLabNote(
         data.report.markers.length > 0
           ? `Read ${data.report.markers.length} results from "${data.report.title}". Review them below, then choose veg or non-veg to build your meal plan.`
-          : `"${data.report.title}" is saved. Add its results with the paste option below, then choose veg or non-veg to build your meal plan.`,
+          : `"${data.report.title}" is saved. Its results couldn't be read from the file itself — add them with a screenshot or the paste option below, then choose veg or non-veg to build your meal plan.`,
       );
       invalidate();
     },
@@ -714,6 +715,36 @@ export function App() {
   const deleteLab = useMutation({
     mutationFn: (id: number) => api.deleteLabReport({ id }),
     onSuccess: invalidate,
+  });
+
+  const rereadPdf = useMutation({
+    mutationFn: async (report: LabReport) => {
+      const { url } = await api.getLabReportFileUrl({ id: report.id });
+      if (!url) throw new Error("Couldn't load the stored PDF. Try uploading it again.");
+      const res = await fetch(url);
+      if (!res.ok) throw new Error("Couldn't load the stored PDF. Try uploading it again.");
+      const blob = await res.blob();
+      const file = new File([blob], report.fileName ?? "lab-report.pdf", {
+        type: "application/pdf",
+      });
+      const { dataBase64 } = await fileToBase64(file);
+      return api.rereadLabReportPdf({ id: report.id, dataBase64 });
+    },
+    onSuccess: (data) => {
+      if (data.error || !data.report) {
+        setLabError(data.error ?? "Couldn't read that PDF. Try uploading it again.");
+        return;
+      }
+      setLabError(null);
+      setSelectedLabId(data.report.id);
+      setPlanError(null);
+      setLabNote(
+        `Read ${data.report.markers.length} results from "${data.report.title}". Review the good and the needs-attention summary below, then choose veg or non-veg to build your meal plan.`,
+      );
+      invalidate();
+    },
+    onError: (error) => setLabError(error.message),
+    onSettled: () => setRereadingId(null),
   });
 
   const generatePlan = useMutation({
@@ -788,7 +819,7 @@ export function App() {
       return;
     }
     if (activeLab.markers.length === 0) {
-      setPlanError("This report has no readable results yet — add its values first (screenshot or paste), then generate the plan.");
+      setPlanError("This report has no readable results yet — if it's a PDF, tap \"Read results from this PDF\" on the report above; otherwise add its values first (screenshot or paste), then generate the plan.");
       return;
     }
     setPlanError(null);
@@ -1679,8 +1710,8 @@ export function App() {
                 : "Upload blood work — photo, screenshot or PDF"}
             </button>
             <p className="mt-2 text-xs text-[var(--dim)]">
-              Photos and screenshots are read automatically. For a PDF, upload a
-              screenshot of the results pages, or paste the key values below.
+              Photos, screenshots and PDFs are all read automatically — a PDF
+              is read across every one of its pages.
             </p>
             <div className="mt-4 border-t border-[var(--border)] pt-3">
               <label htmlFor="lab-text" className={labelCls}>
@@ -1765,6 +1796,50 @@ export function App() {
                   {report.summary && (
                     <p className="mt-2 text-sm text-[var(--text)]">{report.summary}</p>
                   )}
+                  {report.mimeType === "application/pdf" && report.markers.length === 0 && (
+                    <button
+                      type="button"
+                      aria-label={`Read results from this PDF: ${report.title}`}
+                      disabled={rereadPdf.isPending}
+                      onClick={() => {
+                        setLabError(null);
+                        setLabNote(null);
+                        setRereadingId(report.id);
+                        rereadPdf.mutate(report);
+                      }}
+                      className="mt-3 w-full rounded-xl bg-[var(--accent)] px-4 py-2.5 font-display text-sm font-bold text-white disabled:opacity-50"
+                    >
+                      {rereadingId === report.id ? "Reading every page of your PDF…" : "Read results from this PDF"}
+                    </button>
+                  )}
+                  {(report.goodResults.length > 0 || report.needsAttention.length > 0 || report.concerns.length > 0) && (
+                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                      {report.goodResults.length > 0 && (
+                        <div className="rounded-xl bg-[var(--surface-alt)] p-3">
+                          <p className="text-xs font-semibold uppercase tracking-wide text-[var(--accent)]">
+                            The good
+                          </p>
+                          <ul className="mt-1 list-disc pl-5 text-sm text-[var(--text)]">
+                            {report.goodResults.map((g) => (
+                              <li key={g}>{g}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {(report.needsAttention.length > 0 || report.concerns.length > 0) && (
+                        <div className="rounded-xl bg-[var(--surface-alt)] p-3">
+                          <p className="text-xs font-semibold uppercase tracking-wide text-[var(--warn)]">
+                            Needs attention
+                          </p>
+                          <ul className="mt-1 list-disc pl-5 text-sm text-[var(--text)]">
+                            {(report.needsAttention.length > 0 ? report.needsAttention : report.concerns).map((c) => (
+                              <li key={c}>{c}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {report.markers.length > 0 && (
                     <div className="mt-3 overflow-hidden rounded-xl border border-[var(--border)]">
                       <table className="w-full text-left text-sm">
@@ -1811,18 +1886,6 @@ export function App() {
                       <ul className="mt-1 list-disc pl-5 text-sm text-[var(--text)]">
                         {report.keyFindings.map((f) => (
                           <li key={f}>{f}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-                  {report.concerns.length > 0 && (
-                    <div className="mt-2">
-                      <p className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
-                        Worth addressing
-                      </p>
-                      <ul className="mt-1 list-disc pl-5 text-sm text-[var(--text)]">
-                        {report.concerns.map((c) => (
-                          <li key={c}>{c}</li>
                         ))}
                       </ul>
                     </div>

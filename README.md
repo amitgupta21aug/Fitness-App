@@ -22,13 +22,18 @@ see calories and macros roll up for the day against your goals.
   guide, days within guide, average fiber, and your step-goal streak. Today's
   saturated-fat tile flags amber when it passes the guide.
 - **Blood work & meal plan** — upload a lab report as a photo, screenshot,
-  or PDF, or paste key values as text. The app extracts each marker with its
-  value, reference range, and a High/Low/In-range flag, plus a plain-language
-  summary, key findings, and concerns. Before any plan is generated it asks
-  Veg or Non-veg, then builds a 7-day plan tailored to your actual results
-  (cholesterol/ApoB, blood sugar, vitamin D, etc.) and your calorie goal,
-  with daily nutrition targets, a shopping list, and tips. Each plan meal has
-  a "Log this" button that adds it straight to the day you're viewing.
+  or PDF, or paste key values as text. Multi-page PDFs are read end to end
+  (PDF.js text layer, every page); a PDF that is only scanned page images is
+  saved for viewing with an honest note pointing to a screenshot or paste.
+  The app extracts each marker with its value, reference range, and a
+  High/Low/In-range flag, plus a plain-language summary, key findings,
+  concerns, and a "The good / Needs attention" split. Before any plan is
+  generated it asks Veg or Non-veg, then builds a 7-day plan tailored to your
+  actual results (cholesterol/ApoB, blood sugar, vitamin D, etc.) and your
+  calorie goal, with daily nutrition targets, a shopping list, and tips. Each
+  plan meal has a "Log this" button that adds it straight to the day you're
+  viewing. A report uploaded before PDF reading existed can be re-read in
+  place with "Read results from this PDF" — no re-upload needed.
 - **Steps** — manual entry or quick-adds, plus a daily sync from Apple Health
   (in the original setup). Step and calorie progress show against editable
   goals (defaults: 2,000 kcal / 10,000 steps).

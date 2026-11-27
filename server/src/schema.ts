@@ -49,6 +49,10 @@ export const labReports = sqliteTable("lab_reports", {
   // JSON string: array of strings
   keyFindingsJson: text("key_findings_json"),
   concernsJson: text("concerns_json"),
+  // JSON string: array of strings — the "good" results, in plain language
+  goodResultsJson: text("good_results_json"),
+  // JSON string: array of strings — results outside their range, plain language
+  needsAttentionJson: text("needs_attention_json"),
   rawText: text("raw_text"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
