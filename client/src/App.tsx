@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim, fileToBase64 } from "@hatch/space-sdk/client";
+import { PdfViewer } from "@hatch/space-sdk/pdf";
 import {
 Bar,
 BarChart,
@@ -21,6 +22,9 @@ type FoodEstimate = NonNullable<
   ApiResponse<typeof api, "estimateFoodFromPhoto">["estimate"]
 >;
 type Meal = FoodEntry["meal"];
+type LabReport = ApiResponse<typeof api, "listLabReports">["reports"][number];
+type MealPlan = ApiResponse<typeof api, "listMealPlans">["plans"][number];
+type DietPreference = "veg" | "nonveg";
 
 const MEALS: { value: Meal; label: string }[] = [
   { value: "breakfast", label: "Breakfast" },
@@ -170,6 +174,189 @@ function CalorieRing({
   );
 }
 
+function flagBadge(flag: LabReport["markers"][number]["flag"]) {
+  if (flag === "high")
+    return (
+      <span className="rounded-full bg-[var(--warn)] px-2 py-0.5 text-[11px] font-bold text-white">
+        High
+      </span>
+    );
+  if (flag === "low")
+    return (
+      <span className="rounded-full bg-[var(--warn)] px-2 py-0.5 text-[11px] font-bold text-white">
+        Low
+      </span>
+    );
+  if (flag === "normal")
+    return (
+      <span className="rounded-full bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
+        In range
+      </span>
+    );
+  return (
+    <span className="rounded-full bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--dim)]">
+      —
+    </span>
+  );
+}
+
+function LabFileView({ reportId, mimeType, title }: { reportId: number; mimeType: string | null; title: string }) {
+  const q = useQuery({
+    queryKey: ["lab-file", reportId],
+    queryFn: () => api.getLabReportFileUrl({ id: reportId }),
+  });
+  if (q.isPending) return <p className="mt-3 text-sm text-[var(--dim)]">Loading file…</p>;
+  if (!q.data?.url) return null;
+  if (mimeType === "application/pdf") {
+    return (
+      <div className="mt-3 overflow-hidden rounded-xl border border-[var(--border)]">
+        <PdfViewer src={q.data.url} ariaLabel={`Lab report file: ${title}`} />
+      </div>
+    );
+  }
+  return (
+    <img
+      src={q.data.url}
+      alt={`Uploaded lab report: ${title}`}
+      className="mt-3 max-h-64 w-full rounded-xl object-contain bg-[var(--surface-alt)]"
+    />
+  );
+}
+
+function MealPlanView({
+  plan,
+  onLogMeal,
+  loggingKey,
+}: {
+  plan: MealPlan;
+  onLogMeal: (name: string, calories: number, meal: Meal, key: string) => void;
+  loggingKey: string | null;
+}) {
+  const [openDay, setOpenDay] = useState(0);
+  const content = plan.plan;
+  if (!content) {
+    return <p className="mt-2 text-sm text-[var(--dim)]">This plan's details couldn't be loaded.</p>;
+  }
+  const t = content.dailyTargets;
+  const targets: { label: string; value: string }[] = [];
+  if (t.calories != null) targets.push({ label: "Calories", value: `${fmt(Math.round(t.calories))} kcal` });
+  if (t.proteinG != null) targets.push({ label: "Protein", value: `${fmtG(t.proteinG)} g` });
+  if (t.carbsG != null) targets.push({ label: "Carbs", value: `${fmtG(t.carbsG)} g` });
+  if (t.fiberG != null) targets.push({ label: "Fiber", value: `${fmtG(t.fiberG)} g` });
+  if (t.saturatedFatMaxG != null) targets.push({ label: "Sat fat max", value: `${fmtG(t.saturatedFatMaxG)} g` });
+  if (t.sodiumMg != null) targets.push({ label: "Sodium max", value: `${fmt(Math.round(t.sodiumMg))} mg` });
+  const mealRows: { key: Meal; label: string }[] = [
+    { key: "breakfast", label: "Breakfast" },
+    { key: "lunch", label: "Lunch" },
+    { key: "dinner", label: "Dinner" },
+    { key: "snack", label: "Snack" },
+  ];
+  return (
+    <div className="mt-3">
+      <p className="text-sm text-[var(--text)]">{content.summary}</p>
+      {targets.length > 0 && (
+        <div className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-6">
+          {targets.map((x) => (
+            <div key={x.label} className="rounded-xl bg-[var(--surface-alt)] px-2 py-2 text-center">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-[var(--dim)]">{x.label}</p>
+              <p className="font-display text-sm font-bold text-[var(--text)]">{x.value}</p>
+            </div>
+          ))}
+        </div>
+      )}
+      {content.focusAreas.length > 0 && (
+        <div className="mt-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+            Built around your labs
+          </p>
+          <ul className="mt-1 list-disc pl-5 text-sm text-[var(--text)]">
+            {content.focusAreas.map((f) => (
+              <li key={f}>{f}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      <div className="mt-4 space-y-2">
+        {content.days.map((d, i) => (
+          <div key={d.dayLabel} className="rounded-2xl border border-[var(--border)]">
+            <button
+              type="button"
+              aria-expanded={openDay === i}
+              aria-label={`${d.dayLabel}, ${fmt(d.totalCalories)} calories — ${openDay === i ? "collapse" : "expand"}`}
+              onClick={() => setOpenDay(openDay === i ? -1 : i)}
+              className="flex w-full items-center justify-between px-3 py-2.5 text-left"
+            >
+              <span className="font-display text-sm font-bold text-[var(--text)]">{d.dayLabel}</span>
+              <span className="text-sm text-[var(--dim)]">
+                {fmt(d.totalCalories)} kcal {openDay === i ? "▾" : "▸"}
+              </span>
+            </button>
+            {openDay === i && (
+              <div className="border-t border-[var(--border)] px-3 py-2">
+                {mealRows.map((r) => {
+                  const item = d[r.key];
+                  const key = `${plan.id}-${i}-${r.key}`;
+                  return (
+                    <div key={r.key} className="flex items-start gap-2 py-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold text-[var(--text)]">
+                          <span className="text-[var(--dim)]">{r.label}: </span>
+                          {item.name}
+                          <span className="ml-1 text-xs font-medium text-[var(--dim)]">
+                            {fmt(item.calories)} kcal
+                          </span>
+                        </p>
+                        <p className="text-sm text-[var(--dim)]">{item.description}</p>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label={`Log ${item.name} to the selected day as ${r.label}`}
+                        disabled={loggingKey != null}
+                        onClick={() => onLogMeal(item.name, Math.round(item.calories), r.key, key)}
+                        className="shrink-0 rounded-lg bg-[var(--surface-alt)] px-3 py-1.5 text-xs font-semibold text-[var(--accent)] disabled:opacity-50"
+                      >
+                        {loggingKey === key ? "Logging…" : "Log this"}
+                      </button>
+                    </div>
+                  );
+                })}
+                {d.focusNote && (
+                  <p className="pb-2 text-xs italic text-[var(--dim)]">{d.focusNote}</p>
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+      {content.groceryList.length > 0 && (
+        <div className="mt-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+            Week's shopping list
+          </p>
+          <p className="mt-1 text-sm text-[var(--text)]">{content.groceryList.join(" · ")}</p>
+        </div>
+      )}
+      {content.lifestyleTips.length > 0 && (
+        <div className="mt-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+            Alongside the food
+          </p>
+          <ul className="mt-1 list-disc pl-5 text-sm text-[var(--text)]">
+            {content.lifestyleTips.map((tip) => (
+              <li key={tip}>{tip}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {content.cautions.length > 0 && (
+        <p className="mt-3 rounded-xl bg-[var(--surface-alt)] px-3 py-2 text-xs text-[var(--dim)]">
+          {content.cautions.join(" ")}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function App() {
   const queryClient = useQueryClient();
   const todayKey = toKey(new Date());
@@ -210,6 +397,20 @@ export function App() {
   const [stepsSource, setStepsSource] = useState("");
   const [stepsError, setStepsError] = useState<string | null>(null);
 
+  // Lab reports & meal plan state
+  const labFileInputRef = useRef<HTMLInputElement>(null);
+  const [labError, setLabError] = useState<string | null>(null);
+  const [labNote, setLabNote] = useState<string | null>(null);
+  const [labText, setLabText] = useState("");
+  const [showLabFileId, setShowLabFileId] = useState<number | null>(null);
+  const [selectedLabId, setSelectedLabId] = useState<number | null>(null);
+  const [dietPref, setDietPref] = useState<DietPreference | null>(null);
+  const [planNotes, setPlanNotes] = useState("");
+  const [planError, setPlanError] = useState<string | null>(null);
+  const [openPlanId, setOpenPlanId] = useState<number | null>(null);
+  const [loggingKey, setLoggingKey] = useState<string | null>(null);
+  const [logPlanNote, setLogPlanNote] = useState<string | null>(null);
+
   // Goals form state
   const [goalDraft, setGoalDraft] = useState<{ cal: string; steps: string } | null>(null);
   const [goalSaved, setGoalSaved] = useState(false);
@@ -235,6 +436,21 @@ export function App() {
     queryKey: ["history", historySince],
     queryFn: () => api.getHistory({ since: historySince }),
   });
+  const labsQuery = useQuery({
+    queryKey: ["lab-reports"],
+    queryFn: () => api.listLabReports({}),
+  });
+  const plansQuery = useQuery({
+    queryKey: ["meal-plans"],
+    queryFn: () => api.listMealPlans({}),
+  });
+  const labReports = labsQuery.data?.reports ?? [];
+  const mealPlans = plansQuery.data?.plans ?? [];
+  const activeLabId =
+    selectedLabId != null && labReports.some((r) => r.id === selectedLabId)
+      ? selectedLabId
+      : (labReports[0]?.id ?? null);
+  const activeLab = labReports.find((r) => r.id === activeLabId) ?? null;
 
   const foodEntries = foodQuery.data?.entries ?? [];
   const stepEntries = stepsQuery.data?.entries ?? [];
@@ -452,6 +668,136 @@ export function App() {
     },
     onError: (error) => setGoalError(error.message),
   });
+
+  const uploadLab = useMutation({
+    mutationFn: (payload: { dataBase64: string; mimeType: string; fileName?: string }) =>
+      api.uploadLabReport(payload),
+    onSuccess: (data) => {
+      if (data.error || !data.report) {
+        setLabError(data.error ?? "Couldn't read that file. Try another one.");
+        return;
+      }
+      setLabError(null);
+      setSelectedLabId(data.report.id);
+      setDietPref(null);
+      setPlanError(null);
+      setLabNote(
+        data.report.markers.length > 0
+          ? `Read ${data.report.markers.length} results from "${data.report.title}". Review them below, then choose veg or non-veg to build your meal plan.`
+          : `"${data.report.title}" is saved. Add its results with the paste option below, then choose veg or non-veg to build your meal plan.`,
+      );
+      invalidate();
+    },
+    onError: (error) => setLabError(error.message),
+  });
+
+  const createLabFromText = useMutation({
+    mutationFn: (text: string) => api.createLabReportFromText({ text }),
+    onSuccess: (data) => {
+      if (data.error || !data.report) {
+        setLabError(data.error ?? "Couldn't read those results. Try again with test names and values.");
+        return;
+      }
+      setLabError(null);
+      setLabText("");
+      setSelectedLabId(data.report.id);
+      setDietPref(null);
+      setPlanError(null);
+      setLabNote(
+        `Saved "${data.report.title}" with ${data.report.markers.length} results. Now choose veg or non-veg below to build your meal plan.`,
+      );
+      invalidate();
+    },
+    onError: (error) => setLabError(error.message),
+  });
+
+  const deleteLab = useMutation({
+    mutationFn: (id: number) => api.deleteLabReport({ id }),
+    onSuccess: invalidate,
+  });
+
+  const generatePlan = useMutation({
+    mutationFn: (payload: { labReportId: number; dietPreference: DietPreference; notes?: string }) =>
+      api.generateMealPlan(payload),
+    onSuccess: (data) => {
+      if (data.error || !data.plan) {
+        setPlanError(data.error ?? "Couldn't generate a plan this time. Please try again.");
+        return;
+      }
+      setPlanError(null);
+      setOpenPlanId(data.plan.id);
+      invalidate();
+    },
+    onError: (error) => setPlanError(error.message),
+  });
+
+  const deletePlan = useMutation({
+    mutationFn: (id: number) => api.deleteMealPlan({ id }),
+    onSuccess: invalidate,
+  });
+
+  const logPlanMeal = useMutation({
+    mutationFn: async (payload: { name: string; calories: number; meal: Meal }) =>
+      await api.addFoodEntry({
+        date,
+        name: payload.name,
+        calories: payload.calories,
+        meal: payload.meal,
+        note: "From meal plan",
+      }),
+    onSuccess: (_data, variables) => {
+      setLogPlanNote(`Logged "${variables.name}" to ${prettyDate(date, todayKey)}.`);
+      invalidate();
+    },
+    onError: (error) => setLogPlanNote(error.message),
+    onSettled: () => setLoggingKey(null),
+  });
+
+  async function onLabFilePicked(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setLabError(null);
+    setLabNote(null);
+    try {
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      uploadLab.mutate({ dataBase64, mimeType, fileName: file.name });
+    } catch {
+      setLabError("Couldn't read that file. Try a JPEG, PNG or PDF.");
+    }
+  }
+
+  function submitLabText() {
+    const text = labText.trim();
+    if (text.length < 10) {
+      setLabError("Paste your key results first — test names with values, e.g. 'LDL 148 mg/dL, ApoB 118, HbA1c 5.9%'.");
+      return;
+    }
+    setLabError(null);
+    setLabNote(null);
+    createLabFromText.mutate(text);
+  }
+
+  function submitGeneratePlan() {
+    if (activeLab == null) {
+      setPlanError("Upload or paste a lab report first.");
+      return;
+    }
+    if (dietPref == null) {
+      setPlanError("Choose veg or non-veg first — the whole plan is built around that choice.");
+      return;
+    }
+    if (activeLab.markers.length === 0) {
+      setPlanError("This report has no readable results yet — add its values first (screenshot or paste), then generate the plan.");
+      return;
+    }
+    setPlanError(null);
+    generatePlan.mutate({
+      labReportId: activeLab.id,
+      dietPreference: dietPref,
+      notes: planNotes.trim() ? planNotes.trim() : undefined,
+    });
+  }
 
   function submitFood(e: FormEvent) {
     e.preventDefault();
@@ -1301,6 +1647,363 @@ export function App() {
               </>
             )}
           </div>
+        </section>
+
+        {/* Blood work & meal plan */}
+        <section aria-label="Blood work and meal plan" className="mt-8">
+          <h2 className="font-display text-xl font-bold text-[var(--text)]">
+            Blood work &amp; meal plan
+          </h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">
+            Upload your lab report and get a 7-day meal plan built around your
+            results — cholesterol and ApoB included.
+          </p>
+
+          <div className="mt-3 rounded-3xl bg-[var(--surface)] p-4 shadow-sm">
+            <input
+              ref={labFileInputRef}
+              type="file"
+              accept="image/jpeg,image/png,application/pdf"
+              className="hidden"
+              aria-label="Lab report file"
+              onChange={onLabFilePicked}
+            />
+            <button
+              type="button"
+              onClick={() => labFileInputRef.current?.click()}
+              disabled={uploadLab.isPending}
+              className="w-full rounded-xl border-2 border-dashed border-[var(--border)] px-4 py-3 text-base font-semibold text-[var(--accent)] disabled:opacity-50"
+            >
+              {uploadLab.isPending
+                ? "Reading your lab report…"
+                : "Upload blood work — photo, screenshot or PDF"}
+            </button>
+            <p className="mt-2 text-xs text-[var(--dim)]">
+              Photos and screenshots are read automatically. For a PDF, upload a
+              screenshot of the results pages, or paste the key values below.
+            </p>
+            <div className="mt-4 border-t border-[var(--border)] pt-3">
+              <label htmlFor="lab-text" className={labelCls}>
+                Or paste your results
+              </label>
+              <textarea
+                id="lab-text"
+                aria-label="Paste your lab results as text"
+                className={`${inputCls} min-h-20`}
+                placeholder="e.g. Total cholesterol 212 mg/dL, LDL 148, HDL 46, Triglycerides 178, ApoB 118, HbA1c 5.9%, Vitamin D 22 ng/mL"
+                {...FIELDS.createLabReportFromText.text}
+                value={labText}
+                onChange={(e) => setLabText(e.target.value)}
+              />
+              <button
+                type="button"
+                onClick={submitLabText}
+                disabled={createLabFromText.isPending}
+                className="mt-2 w-full rounded-xl bg-[var(--surface-alt)] px-4 py-2.5 text-sm font-semibold text-[var(--text)] disabled:opacity-50"
+              >
+                {createLabFromText.isPending ? "Reading results…" : "Save pasted results"}
+              </button>
+            </div>
+            {labError && (
+              <p className="mt-3 text-sm font-medium text-[var(--warn)]" role="alert">
+                {labError}
+              </p>
+            )}
+            {labNote && <p className="mt-3 text-sm text-[var(--dim)]">{labNote}</p>}
+          </div>
+
+          {/* Saved lab reports */}
+          {labsQuery.isPending ? (
+            <p className="mt-4 text-sm text-[var(--dim)]">Loading lab reports…</p>
+          ) : labReports.length === 0 ? (
+            <p className="mt-4 rounded-3xl bg-[var(--surface)] p-5 text-center text-sm text-[var(--dim)] shadow-sm">
+              No lab reports yet. Upload your latest blood work above and your
+              results will show up here.
+            </p>
+          ) : (
+            <ul className="mt-4 space-y-3">
+              {labReports.map((report) => (
+                <li key={report.id} className="rounded-3xl bg-[var(--surface)] p-4 shadow-sm">
+                  <div className="flex items-start gap-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="font-display text-base font-bold text-[var(--text)]">
+                        {report.title}
+                      </p>
+                      <p className="text-xs text-[var(--dim)]">
+                        {report.reportDate ? `Report date ${report.reportDate} · ` : ""}
+                        Added{" "}
+                        {new Date(report.created_at).toLocaleDateString(undefined, {
+                          month: "short",
+                          day: "numeric",
+                          year: "numeric",
+                        })}
+                        {report.id === activeLabId ? " · Used for meal plan below" : ""}
+                      </p>
+                    </div>
+                    {report.hasFile && (
+                      <button
+                        type="button"
+                        aria-label={`${showLabFileId === report.id ? "Hide" : "View"} file for ${report.title}`}
+                        onClick={() => setShowLabFileId(showLabFileId === report.id ? null : report.id)}
+                        className="shrink-0 rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm font-medium text-[var(--text)]"
+                      >
+                        {showLabFileId === report.id ? "Hide file" : "View file"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Delete lab report ${report.title}`}
+                      onClick={() => deleteLab.mutate(report.id)}
+                      className="shrink-0 rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm font-medium text-[var(--warn)]"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                  {showLabFileId === report.id && report.hasFile && (
+                    <LabFileView reportId={report.id} mimeType={report.mimeType} title={report.title} />
+                  )}
+                  {report.summary && (
+                    <p className="mt-2 text-sm text-[var(--text)]">{report.summary}</p>
+                  )}
+                  {report.markers.length > 0 && (
+                    <div className="mt-3 overflow-hidden rounded-xl border border-[var(--border)]">
+                      <table className="w-full text-left text-sm">
+                        <thead>
+                          <tr className="bg-[var(--surface-alt)] text-xs uppercase tracking-wide text-[var(--dim)]">
+                            <th scope="col" className="px-3 py-2 font-semibold">Test</th>
+                            <th scope="col" className="px-3 py-2 font-semibold">Result</th>
+                            <th scope="col" className="px-3 py-2 font-semibold">Reference</th>
+                            <th scope="col" className="px-3 py-2 font-semibold">Flag</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--border)]">
+                          {report.markers.map((m, i) => (
+                            <tr key={`${m.name}-${i}`}>
+                              <td className="px-3 py-2 font-medium text-[var(--text)]">{m.name}</td>
+                              <td className="px-3 py-2 text-[var(--text)]">
+                                {m.value}
+                                {m.unit ? ` ${m.unit}` : ""}
+                              </td>
+                              <td className="px-3 py-2 text-[var(--dim)]">{m.referenceRange ?? "—"}</td>
+                              <td className="px-3 py-2">{flagBadge(m.flag)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {report.markers.some((m) => m.note) && (
+                    <ul className="mt-2 list-disc pl-5 text-xs text-[var(--dim)]">
+                      {report.markers
+                        .filter((m) => m.note)
+                        .map((m, i) => (
+                          <li key={`${m.name}-note-${i}`}>
+                            {m.name}: {m.note}
+                          </li>
+                        ))}
+                    </ul>
+                  )}
+                  {report.keyFindings.length > 0 && (
+                    <div className="mt-3">
+                      <p className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+                        Key findings
+                      </p>
+                      <ul className="mt-1 list-disc pl-5 text-sm text-[var(--text)]">
+                        {report.keyFindings.map((f) => (
+                          <li key={f}>{f}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {report.concerns.length > 0 && (
+                    <div className="mt-2">
+                      <p className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+                        Worth addressing
+                      </p>
+                      <ul className="mt-1 list-disc pl-5 text-sm text-[var(--text)]">
+                        {report.concerns.map((c) => (
+                          <li key={c}>{c}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {report.id !== activeLabId && (
+                    <button
+                      type="button"
+                      aria-label={`Use ${report.title} for a meal plan`}
+                      onClick={() => {
+                        setSelectedLabId(report.id);
+                        setPlanError(null);
+                      }}
+                      className="mt-3 text-sm font-semibold text-[var(--accent)] underline"
+                    >
+                      Use this report for a meal plan
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {/* Meal plan builder — veg / non-veg asked before generating */}
+          {labReports.length > 0 && activeLab && (
+            <div className="mt-4 rounded-3xl bg-[var(--surface)] p-4 shadow-sm">
+              <h3 className="font-display text-lg font-bold text-[var(--text)]">
+                Create a meal plan from {activeLab.title}
+              </h3>
+              <p className="mt-1 text-sm font-medium text-[var(--text)]">
+                First — veg or non-veg?
+              </p>
+              <p className="text-sm text-[var(--dim)]">
+                The whole 7-day plan is built around your answer, so pick before
+                generating.
+              </p>
+              <div className="mt-3 grid grid-cols-2 gap-2" role="group" aria-label="Diet preference">
+                <button
+                  type="button"
+                  aria-pressed={dietPref === "veg"}
+                  aria-label="Vegetarian meal plan"
+                  onClick={() => {
+                    setDietPref("veg");
+                    setPlanError(null);
+                  }}
+                  className={
+                    dietPref === "veg"
+                      ? "rounded-2xl border-2 border-[var(--accent)] bg-[var(--surface-alt)] px-3 py-3 text-left"
+                      : "rounded-2xl border-2 border-[var(--border)] px-3 py-3 text-left"
+                  }
+                >
+                  <span className="font-display text-base font-bold text-[var(--text)]">Veg</span>
+                  <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                    No meat or fish — lentils, beans, tofu, paneer, eggs &amp; dairy
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={dietPref === "nonveg"}
+                  aria-label="Non-vegetarian meal plan"
+                  onClick={() => {
+                    setDietPref("nonveg");
+                    setPlanError(null);
+                  }}
+                  className={
+                    dietPref === "nonveg"
+                      ? "rounded-2xl border-2 border-[var(--accent)] bg-[var(--surface-alt)] px-3 py-3 text-left"
+                      : "rounded-2xl border-2 border-[var(--border)] px-3 py-3 text-left"
+                  }
+                >
+                  <span className="font-display text-base font-bold text-[var(--text)]">Non-veg</span>
+                  <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                    Fish, chicken &amp; eggs, favoring lean and fatty-fish options
+                  </span>
+                </button>
+              </div>
+              <div className="mt-3">
+                <label htmlFor="plan-notes" className={labelCls}>
+                  Anything else?{" "}
+                  <span className="font-normal text-[var(--dim)]">(optional)</span>
+                </label>
+                <input
+                  id="plan-notes"
+                  aria-label="Notes for the meal plan"
+                  className={inputCls}
+                  placeholder="e.g. no spicy food, quick weekday dinners, South Indian breakfasts"
+                  {...FIELDS.generateMealPlan.notes}
+                  value={planNotes}
+                  onChange={(e) => setPlanNotes(e.target.value)}
+                />
+              </div>
+              {planError && (
+                <p className="mt-3 text-sm font-medium text-[var(--warn)]" role="alert">
+                  {planError}
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={submitGeneratePlan}
+                disabled={generatePlan.isPending}
+                className="mt-4 w-full rounded-xl bg-[var(--accent)] px-4 py-3 font-display text-base font-bold text-white disabled:opacity-50"
+              >
+                {generatePlan.isPending
+                  ? "Building your 7-day plan…"
+                  : dietPref == null
+                    ? "Choose veg or non-veg to generate"
+                    : `Generate 7-day ${dietPref === "veg" ? "veg" : "non-veg"} meal plan`}
+              </button>
+              {generatePlan.isPending && (
+                <p className="mt-2 text-center text-xs text-[var(--dim)]">
+                  This reads your labs and plans a full week — it can take a minute.
+                </p>
+              )}
+              {logPlanNote && (
+                <p className="mt-2 text-center text-sm font-medium text-[var(--accent)]">
+                  {logPlanNote}
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Saved meal plans */}
+          {plansQuery.isPending ? (
+            <p className="mt-4 text-sm text-[var(--dim)]">Loading meal plans…</p>
+          ) : mealPlans.length > 0 ? (
+            <ul className="mt-4 space-y-3">
+              {mealPlans.map((plan) => (
+                <li key={plan.id} className="rounded-3xl bg-[var(--surface)] p-4 shadow-sm">
+                  <div className="flex items-start gap-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="font-display text-base font-bold text-[var(--text)]">
+                        {plan.title}
+                      </p>
+                      <p className="text-xs text-[var(--dim)]">
+                        {plan.dietPreference === "veg" ? "Vegetarian" : "Non-vegetarian"} ·{" "}
+                        {new Date(plan.created_at).toLocaleDateString(undefined, {
+                          month: "short",
+                          day: "numeric",
+                          year: "numeric",
+                        })}
+                        {" · "}Tap a day to see meals, and log any meal straight into{" "}
+                        {prettyDate(date, todayKey)}.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      aria-expanded={openPlanId === plan.id}
+                      aria-label={`${openPlanId === plan.id ? "Hide" : "Show"} meal plan ${plan.title}`}
+                      onClick={() => setOpenPlanId(openPlanId === plan.id ? null : plan.id)}
+                      className="shrink-0 rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm font-medium text-[var(--text)]"
+                    >
+                      {openPlanId === plan.id ? "Hide plan" : "View plan"}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete meal plan ${plan.title}`}
+                      onClick={() => deletePlan.mutate(plan.id)}
+                      className="shrink-0 rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm font-medium text-[var(--warn)]"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                  {openPlanId === plan.id && (
+                    <MealPlanView
+                      plan={plan}
+                      loggingKey={loggingKey}
+                      onLogMeal={(name, calories, meal, key) => {
+                        setLoggingKey(key);
+                        setLogPlanNote(null);
+                        logPlanMeal.mutate({ name, calories, meal });
+                      }}
+                    />
+                  )}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          <p className="mt-3 px-1 text-xs text-[var(--dim)]">
+            Meal plans are general nutrition information based on the results
+            read from your report — not medical advice. Discuss out-of-range
+            results with your clinician.
+          </p>
         </section>
 
         {/* History */}

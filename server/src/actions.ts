@@ -112,6 +112,138 @@ const ESTIMATE_RULES = [
   "Name the meal concisely, the way a person would log it. Also give a short heartNote: one plain sentence on how this food's fat profile fits cholesterol-conscious eating — saturated fat tends to raise LDL cholesterol and ApoB, while unsaturated fats and fiber are the favorable side. Keep it factual and brief, not medical advice.",
 ].join("\n");
 
+const labMarkerShape = z.object({
+  name: z.string(),
+  value: z.string(),
+  unit: z.string().nullable(),
+  referenceRange: z.string().nullable(),
+  flag: z.enum(["low", "normal", "high", "unknown"]),
+  note: z.string().nullable(),
+});
+
+const labExtractionShape = z.object({
+  title: z.string(),
+  reportDate: z.string().nullable(),
+  summary: z.string(),
+  markers: z.array(labMarkerShape),
+  keyFindings: z.array(z.string()),
+  concerns: z.array(z.string()),
+});
+
+const labReportShape = z.object({
+  id: z.number(),
+  title: z.string(),
+  reportDate: z.string().nullable(),
+  mimeType: z.string().nullable(),
+  fileName: z.string().nullable(),
+  hasFile: z.boolean(),
+  summary: z.string().nullable(),
+  markers: z.array(labMarkerShape),
+  keyFindings: z.array(z.string()),
+  concerns: z.array(z.string()),
+  created_at: z.string(),
+});
+
+type LabRow = typeof schema.labReports.$inferSelect;
+
+function parseJsonArray<T>(raw: string | null, fallback: T[]): T[] {
+  if (!raw) return fallback;
+  try {
+    const v: unknown = JSON.parse(raw);
+    return Array.isArray(v) ? (v as T[]) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function labRowToShape(row: LabRow): z.infer<typeof labReportShape> {
+  return {
+    id: row.id,
+    title: row.title,
+    reportDate: row.reportDate,
+    mimeType: row.mimeType,
+    fileName: row.fileName,
+    hasFile: row.blobKey != null,
+    summary: row.summary,
+    markers: parseJsonArray<z.infer<typeof labMarkerShape>>(row.markersJson, []),
+    keyFindings: parseJsonArray<string>(row.keyFindingsJson, []),
+    concerns: parseJsonArray<string>(row.concernsJson, []),
+    created_at: row.createdAt.toISOString(),
+  };
+}
+
+const mealItemShape = z.object({
+  name: z.string(),
+  description: z.string(),
+  calories: z.number(),
+});
+
+const mealPlanDayShape = z.object({
+  dayLabel: z.string(),
+  breakfast: mealItemShape,
+  lunch: mealItemShape,
+  dinner: mealItemShape,
+  snack: mealItemShape,
+  totalCalories: z.number(),
+  focusNote: z.string(),
+});
+
+const mealPlanContentShape = z.object({
+  title: z.string(),
+  summary: z.string(),
+  dailyTargets: z.object({
+    calories: z.number().nullable(),
+    proteinG: z.number().nullable(),
+    carbsG: z.number().nullable(),
+    fiberG: z.number().nullable(),
+    saturatedFatMaxG: z.number().nullable(),
+    sodiumMg: z.number().nullable(),
+  }),
+  focusAreas: z.array(z.string()),
+  days: z.array(mealPlanDayShape),
+  groceryList: z.array(z.string()),
+  lifestyleTips: z.array(z.string()),
+  cautions: z.array(z.string()),
+});
+
+const mealPlanShape = z.object({
+  id: z.number(),
+  labReportId: z.number().nullable(),
+  dietPreference: z.enum(["veg", "nonveg"]),
+  title: z.string(),
+  summary: z.string(),
+  plan: mealPlanContentShape.nullable(),
+  created_at: z.string(),
+});
+
+type MealPlanRow = typeof schema.mealPlans.$inferSelect;
+
+function mealPlanRowToShape(row: MealPlanRow): z.infer<typeof mealPlanShape> {
+  let plan: z.infer<typeof mealPlanContentShape> | null = null;
+  try {
+    plan = mealPlanContentShape.parse(JSON.parse(row.planJson));
+  } catch {
+    plan = null;
+  }
+  return {
+    id: row.id,
+    labReportId: row.labReportId,
+    dietPreference: row.dietPreference,
+    title: row.title,
+    summary: row.summary,
+    plan,
+    created_at: row.createdAt.toISOString(),
+  };
+}
+
+const LAB_EXTRACT_RULES = [
+  "Extract every lab marker you can read: test name, result value exactly as printed, unit, and the reference range printed beside it.",
+  "Flag each marker low, normal, or high by comparing the value to its printed reference range; use unknown when no range is printed or the value cannot be compared.",
+  "Do not invent values that are not visible. If a value is blurry or cut off, skip that marker rather than guessing.",
+  "Title the report the way a person would file it, e.g. 'Lipid panel — Nov 2026'. reportDate is the collection/report date printed on the report as YYYY-MM-DD, or null if not shown.",
+  "Summary: 2-3 plain sentences on what the report shows overall. keyFindings: the most important results in plain language. concerns: results outside their reference range that diet and lifestyle commonly address (cholesterol/ApoB, blood sugar, triglycerides, blood-pressure-related sodium, vitamin D, iron, B12, thyroid where relevant) — factual, brief, and not a diagnosis or medical advice.",
+].join("\n");
+
 export const Actions = {
   getGoals: defineAction({
     description: "Returns the user's daily calorie and step goals.",
@@ -536,6 +668,317 @@ export const Actions = {
         .map(([date, v]) => ({ date, ...v }))
         .sort((a, b) => (a.date < b.date ? 1 : -1));
       return { days };
+    },
+  }),
+
+  listLabReports: defineAction({
+    description: "Lists uploaded blood work / lab reports, newest first, with extracted markers.",
+    request: z.object({}),
+    response: z.object({ reports: z.array(labReportShape) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.labReports)
+        .orderBy(desc(schema.labReports.id));
+      return { reports: rows.map(labRowToShape) };
+    },
+  }),
+
+  uploadLabReport: defineAction({
+    description:
+      "Uploads a blood work / lab report file (JPEG/PNG photo or screenshot, or PDF), stores it, and extracts its markers when it is an image.",
+    request: z.object({
+      dataBase64: z.string().min(1).max(25000000),
+      mimeType: z.string().max(100),
+      fileName: z.string().max(200).optional(),
+    }),
+    response: z.object({
+      report: labReportShape.nullable(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const isImage = args.mimeType === "image/jpeg" || args.mimeType === "image/png";
+      const isPdf = args.mimeType === "application/pdf";
+      if (!isImage && !isPdf) {
+        return {
+          report: null,
+          error: "That file type isn't supported — please use a JPEG/PNG photo or screenshot of your lab report, or a PDF.",
+        };
+      }
+      const bytes = Buffer.from(args.dataBase64, "base64");
+      if (bytes.length === 0 || bytes.length > 18000000) {
+        return { report: null, error: "That file is empty or too large (max about 18 MB)." };
+      }
+      const ext = isPdf ? "pdf" : args.mimeType === "image/png" ? "png" : "jpg";
+      const key = `lab-reports/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${ext}`;
+      await ctx.blobs.put(key, bytes, { contentType: args.mimeType });
+      const db = ctx.db<typeof schema>();
+
+      if (isPdf) {
+        const result = await db
+          .insert(schema.labReports)
+          .values({
+            title: args.fileName ? `Lab report — ${args.fileName}` : "Lab report (PDF)",
+            reportDate: null,
+            blobKey: key,
+            mimeType: args.mimeType,
+            fileName: args.fileName ?? null,
+            summary:
+              "PDF saved. Automatic reading works on photos and screenshots, so for this PDF either upload a screenshot of its results pages, or paste the key values below using 'Paste results instead' — either way you can then build a meal plan from it.",
+            markersJson: JSON.stringify([]),
+            keyFindingsJson: JSON.stringify([]),
+            concernsJson: JSON.stringify([]),
+            rawText: null,
+          })
+          .returning({ id: schema.labReports.id });
+        const id = result[0]?.id;
+        if (!id) throw new Error("uploadLabReport: insert returned no rows");
+        const rows = await db.select().from(schema.labReports).where(eq(schema.labReports.id, id)).limit(1);
+        ctx.invalidateQueries();
+        return { report: rows[0] ? labRowToShape(rows[0]) : null, error: null };
+      }
+
+      const extraction = await ctx.inference.complete(
+        [
+          "Read this blood work / lab report photo or screenshot and extract its results for a health log.",
+          LAB_EXTRACT_RULES,
+        ].join("\n"),
+        {
+          schema: labExtractionShape,
+          images: [
+            {
+              dataBase64: args.dataBase64,
+              mimeType: args.mimeType === "image/png" ? "image/png" : "image/jpeg",
+              caption: "Blood work / lab report to extract results from",
+            },
+          ],
+        },
+      );
+      if (!extraction) {
+        return {
+          report: null,
+          error: "Couldn't read that image. Try a clearer, straight-on photo or a screenshot of the results page.",
+        };
+      }
+      const result = await db
+        .insert(schema.labReports)
+        .values({
+          title: extraction.title,
+          reportDate: extraction.reportDate,
+          blobKey: key,
+          mimeType: args.mimeType,
+          fileName: args.fileName ?? null,
+          summary: extraction.summary,
+          markersJson: JSON.stringify(extraction.markers),
+          keyFindingsJson: JSON.stringify(extraction.keyFindings),
+          concernsJson: JSON.stringify(extraction.concerns),
+          rawText: null,
+        })
+        .returning({ id: schema.labReports.id });
+      const id = result[0]?.id;
+      if (!id) throw new Error("uploadLabReport: insert returned no rows");
+      const rows = await db.select().from(schema.labReports).where(eq(schema.labReports.id, id)).limit(1);
+      ctx.invalidateQueries();
+      return { report: rows[0] ? labRowToShape(rows[0]) : null, error: null };
+    },
+  }),
+
+  createLabReportFromText: defineAction({
+    description:
+      "Creates a lab report from lab values the user pastes or types as text, extracting structured markers from them.",
+    request: z.object({
+      text: z.string().trim().min(10).max(8000),
+    }),
+    response: z.object({
+      report: labReportShape.nullable(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const extraction = await ctx.inference.complete(
+        [
+          `These are blood work / lab results provided as text: "${args.text}"`,
+          "Structure them into a lab report.",
+          LAB_EXTRACT_RULES,
+          "For text input, reference ranges may not be given; when they are not, flag markers using widely used standard adult reference ranges and say in the note that the range is a standard one, not from the report.",
+        ].join("\n"),
+        { schema: labExtractionShape },
+      );
+      if (!extraction) {
+        return {
+          report: null,
+          error: "Couldn't make sense of that text. Include test names and values, e.g. 'Total cholesterol 212 mg/dL, LDL 148, ApoB 118'.",
+        };
+      }
+      const db = ctx.db<typeof schema>();
+      const result = await db
+        .insert(schema.labReports)
+        .values({
+          title: extraction.title,
+          reportDate: extraction.reportDate,
+          blobKey: null,
+          mimeType: null,
+          fileName: null,
+          summary: extraction.summary,
+          markersJson: JSON.stringify(extraction.markers),
+          keyFindingsJson: JSON.stringify(extraction.keyFindings),
+          concernsJson: JSON.stringify(extraction.concerns),
+          rawText: args.text,
+        })
+        .returning({ id: schema.labReports.id });
+      const id = result[0]?.id;
+      if (!id) throw new Error("createLabReportFromText: insert returned no rows");
+      const rows = await db.select().from(schema.labReports).where(eq(schema.labReports.id, id)).limit(1);
+      ctx.invalidateQueries();
+      return { report: rows[0] ? labRowToShape(rows[0]) : null, error: null };
+    },
+  }),
+
+  getLabReportFileUrl: defineAction({
+    description: "Returns a viewable URL for an uploaded lab report file.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ url: z.string().nullable(), mimeType: z.string().nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.labReports)
+        .where(eq(schema.labReports.id, args.id))
+        .limit(1);
+      const row = rows[0];
+      if (!row?.blobKey) return { url: null, mimeType: row?.mimeType ?? null };
+      const url = await ctx.blobs.getUrl(row.blobKey);
+      return { url, mimeType: row.mimeType };
+    },
+  }),
+
+  deleteLabReport: defineAction({
+    description: "Deletes one lab report and its stored file. Meal plans made from it are kept.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.labReports)
+        .where(eq(schema.labReports.id, args.id))
+        .limit(1);
+      const row = rows[0];
+      if (row?.blobKey) {
+        await ctx.blobs.delete(row.blobKey).catch(() => undefined);
+      }
+      await db.delete(schema.labReports).where(eq(schema.labReports.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  listMealPlans: defineAction({
+    description: "Lists generated meal plans, newest first.",
+    request: z.object({}),
+    response: z.object({ plans: z.array(mealPlanShape) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.mealPlans)
+        .orderBy(desc(schema.mealPlans.id));
+      return { plans: rows.map(mealPlanRowToShape) };
+    },
+  }),
+
+  generateMealPlan: defineAction({
+    description:
+      "Generates a 7-day meal plan from a lab report. The caller must have already asked the user for their veg or non-veg preference and passes it in.",
+    request: z.object({
+      labReportId: z.number().int().positive(),
+      dietPreference: z.enum(["veg", "nonveg"]),
+      notes: z.string().max(300).optional(),
+    }),
+    response: z.object({
+      plan: mealPlanShape.nullable(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.labReports)
+        .where(eq(schema.labReports.id, args.labReportId))
+        .limit(1);
+      const lab = rows[0];
+      if (!lab) return { plan: null, error: "That lab report no longer exists." };
+      const markers = parseJsonArray<z.infer<typeof labMarkerShape>>(lab.markersJson, []);
+      const findings = parseJsonArray<string>(lab.keyFindingsJson, []);
+      const concerns = parseJsonArray<string>(lab.concernsJson, []);
+      if (markers.length === 0) {
+        return {
+          plan: null,
+          error: "This report has no readable results yet — add its values first (upload a screenshot or paste the results), then generate the plan.",
+        };
+      }
+      const goals = await loadGoals(ctx);
+      const dietText =
+        args.dietPreference === "veg"
+          ? "strictly vegetarian: no meat, no fish, no seafood. Eggs and dairy are allowed unless a meal says otherwise; lean on lentils, beans, chickpeas, tofu, paneer, Greek yogurt, nuts and seeds for protein."
+          : "non-vegetarian: include fish, chicken, eggs and other lean proteins, favoring fatty fish and lean poultry over red and processed meats, especially where cholesterol or ApoB is a concern.";
+      const markerText = markers
+        .map(
+          (m) =>
+            `${m.name}: ${m.value}${m.unit ? ` ${m.unit}` : ""}${m.referenceRange ? ` (ref ${m.referenceRange})` : ""} — ${m.flag}`,
+        )
+        .join("; ");
+      const content = await ctx.inference.complete(
+        [
+          "Create a practical 7-day meal plan for one person, based on their blood work below. They track calories and macros in a health app, and they care about cholesterol health (including ApoB).",
+          `Diet preference (already chosen by the person — follow it exactly): ${dietText}`,
+          `Their daily calorie goal in the app is about ${goals.calorieGoal} kcal; aim each day's total near it (within ~10%).`,
+          `Lab report: ${lab.title}${lab.reportDate ? ` (${lab.reportDate})` : ""}. Summary: ${lab.summary ?? "not provided"}`,
+          markers.length > 0 ? `Markers: ${markerText}` : "Markers: none extracted; base the plan on the summary and findings.",
+          findings.length > 0 ? `Key findings: ${findings.join("; ")}` : "",
+          concerns.length > 0 ? `Concerns to address through food choices: ${concerns.join("; ")}` : "",
+          args.notes?.trim() ? `The person adds: ${args.notes.trim()}` : "",
+          "Rules for the plan:",
+          "1. Exactly 7 days, labelled 'Day 1' through 'Day 7'. Each day has breakfast, lunch, dinner and one snack, each with a short name, a one-sentence description (main ingredients and cooking style), and estimated calories. totalCalories is the sum of the four meals.",
+          "2. Tailor choices to the labs: where LDL cholesterol, ApoB or triglycerides are high, emphasize soluble fiber (oats, beans, lentils), unsaturated fats (olive oil, nuts, fatty fish if non-veg), plant sterol sources and vegetables, and keep saturated fat low — dailyTargets.saturatedFatMaxG should reflect a cholesterol-conscious target (around 13 g or less). Where blood sugar markers are high, favor high-fiber, lower-glycemic carbs. Where vitamin D, B12 or iron are low, include good food sources of them within the diet preference. Do not claim the plan treats or cures anything.",
+          "3. Keep meals realistic and varied — home-style cooking a person in the US can actually make or buy, with some Indian dishes welcome (dal, sabzi, roti) alongside salads, soups, grains and bowls. Avoid repeating the same main dish on consecutive days.",
+          "4. dailyTargets: sensible daily targets derived from the labs and the calorie goal; use null only where a target makes no sense.",
+          "5. focusAreas: 3-5 short bullets tying plan choices back to specific lab results (name the marker). groceryList: the week's core shopping list, grouped simply as plain item names. lifestyleTips: brief non-food tips that pair with the labs (walking after meals, sleep, re-check timing) without giving medical advice. cautions: include a clear note that this is general nutrition information, not medical advice, and to discuss out-of-range results and any medication questions with their clinician.",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        { schema: mealPlanContentShape, timeout_secs: 240 },
+      );
+      if (!content) {
+        return { plan: null, error: "Couldn't generate a plan this time. Please try again." };
+      }
+      const result = await db
+        .insert(schema.mealPlans)
+        .values({
+          labReportId: lab.id,
+          dietPreference: args.dietPreference,
+          title: content.title,
+          summary: content.summary,
+          planJson: JSON.stringify(content),
+        })
+        .returning({ id: schema.mealPlans.id });
+      const id = result[0]?.id;
+      if (!id) throw new Error("generateMealPlan: insert returned no rows");
+      const saved = await db.select().from(schema.mealPlans).where(eq(schema.mealPlans.id, id)).limit(1);
+      ctx.invalidateQueries();
+      return { plan: saved[0] ? mealPlanRowToShape(saved[0]) : null, error: null };
+    },
+  }),
+
+  deleteMealPlan: defineAction({
+    description: "Deletes one generated meal plan by id.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.mealPlans).where(eq(schema.mealPlans.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
     },
   }),
 } satisfies ActionsModule;

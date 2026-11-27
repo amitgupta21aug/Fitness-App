@@ -36,6 +36,38 @@ export const stepEntries = sqliteTable("step_entries", {
     .$defaultFn(() => new Date()),
 });
 
+export const labReports = sqliteTable("lab_reports", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  title: text("title").notNull(),
+  reportDate: text("report_date"),
+  blobKey: text("blob_key"),
+  mimeType: text("mime_type"),
+  fileName: text("file_name"),
+  summary: text("summary"),
+  // JSON string: array of { name, value, unit, referenceRange, flag, note }
+  markersJson: text("markers_json"),
+  // JSON string: array of strings
+  keyFindingsJson: text("key_findings_json"),
+  concernsJson: text("concerns_json"),
+  rawText: text("raw_text"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const mealPlans = sqliteTable("meal_plans", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  labReportId: integer("lab_report_id"),
+  dietPreference: text("diet_preference", { enum: ["veg", "nonveg"] }).notNull(),
+  title: text("title").notNull(),
+  summary: text("summary").notNull(),
+  // JSON string of the full generated plan object
+  planJson: text("plan_json").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 export const settings = sqliteTable("settings", {
   id: integer("id").primaryKey(),
   calorieGoal: integer("calorie_goal").notNull().default(2000),
